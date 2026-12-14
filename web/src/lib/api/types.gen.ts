@@ -280,6 +280,13 @@ export type KioskLayoutStyles = {
     readings: KioskVisualStyle;
 };
 
+export type KioskModulePayload = {
+    enabled: boolean;
+    settings?: {
+        [key: string]: unknown;
+    };
+};
+
 export type KioskPayload = {
     daily_quote: boolean;
     hide_clock_date: boolean;
@@ -288,6 +295,9 @@ export type KioskPayload = {
     layout_items: KioskLayoutItems;
     layout_styles: KioskLayoutStyles;
     locale: string;
+    modules?: {
+        [key: string]: KioskModulePayload;
+    };
     quote_refresh_seconds: number;
     quote_style: KioskQuoteStyle;
     sensors: Array<string> | null;
@@ -449,6 +459,9 @@ export type PluginDto = {
     styles?: LayoutVisualStyles;
     tone?: string;
     url?: string;
+    values?: {
+        [key: string]: unknown;
+    };
 };
 
 export type PluginDesignDto = {
@@ -482,6 +495,9 @@ export type PluginSettingsDto = {
     styles?: LayoutVisualStyles;
     tone?: 'none' | 'dark' | 'light' | 'warm' | 'cool';
     url?: string;
+    values?: {
+        [key: string]: unknown;
+    };
 };
 
 export type PluginsDto = {
@@ -1014,6 +1030,9 @@ export type PluginSettingsDtoWritable = {
     styles?: LayoutVisualStyles;
     tone?: 'none' | 'dark' | 'light' | 'warm' | 'cool';
     url?: string;
+    values?: {
+        [key: string]: unknown;
+    };
 };
 
 export type PutConfigResponseBodyWritable = {

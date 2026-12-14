@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -19,23 +20,8 @@ import (
 	"github.com/MateEke/picture-frame/internal/state"
 )
 
-type PluginDTO struct {
-	plugins.Descriptor
-	Position      string                     `json:"position,omitempty"`
-	Items         *config.LayoutItemsConfig  `json:"items,omitempty"`
-	Styles        *config.LayoutVisualStyles `json:"styles,omitempty"`
-	URL           string                     `json:"url,omitempty"`
-	JSONPath      string                     `json:"json_path,omitempty"`
-	Refresh       string                     `json:"refresh,omitempty"`
-	FontFamily    string                     `json:"font_family,omitempty"`
-	Color         string                     `json:"color,omitempty"`
-	FontSize      float64                    `json:"font_size,omitempty"`
-	QuotePosition *config.ElementPosition    `json:"quote_position,omitempty"`
-	RetentionDays int                        `json:"retention_days,omitempty"`
-	ShowOnFrame   *bool                      `json:"show_on_frame,omitempty"`
-	Tone          string                     `json:"tone,omitempty"`
-	Shadow        string                     `json:"shadow,omitempty"`
-}
+type PluginDTO = plugins.PluginDTO
+type PluginSettingsDTO = plugins.PluginSettingsDTO
 
 type getPluginsOutput struct {
 	Body []PluginDTO
@@ -49,23 +35,6 @@ type pluginActionInput struct {
 type pluginSettingsInput struct {
 	PluginID string `path:"pluginID"`
 	Body     PluginSettingsDTO
-}
-
-type PluginSettingsDTO struct {
-	Position      string                     `json:"position,omitempty" enum:"bottom,top,left,custom,cinematic,gallery,minimal"`
-	Items         *config.LayoutItemsConfig  `json:"items,omitempty"`
-	Styles        *config.LayoutVisualStyles `json:"styles,omitempty"`
-	URL           string                     `json:"url,omitempty"`
-	JSONPath      string                     `json:"json_path,omitempty"`
-	Refresh       string                     `json:"refresh,omitempty"`
-	FontFamily    string                     `json:"font_family,omitempty" enum:"sans,serif,monospace,google-sans,schibsted,rounded,classic,condensed"`
-	Color         string                     `json:"color,omitempty" pattern:"^#[0-9a-fA-F]{6}$"`
-	FontSize      *float64                   `json:"font_size,omitempty" minimum:"0.75" maximum:"4"`
-	QuotePosition *config.ElementPosition    `json:"quote_position,omitempty"`
-	RetentionDays int                        `json:"retention_days,omitempty" minimum:"1" maximum:"30"`
-	ShowOnFrame   *bool                      `json:"show_on_frame,omitempty"`
-	Tone          string                     `json:"tone,omitempty" enum:"none,dark,light,warm,cool"`
-	Shadow        string                     `json:"shadow,omitempty" enum:"none,soft,strong"`
 }
 
 type PluginDesignDTO struct {
@@ -100,47 +69,71 @@ type quoteOutput struct {
 	}
 }
 
-type pluginAPI struct {
-	settings func(config.Config) PluginDTO
-	update   func(*config.Config, PluginSettingsDTO) error
+type quoteCacheKey struct {
+	url      string
+	jsonPath string
+	refresh  time.Duration
 }
 
-var pluginAPIs = map[string]pluginAPI{
-	plugins.IDLayout: {
-		settings: func(cfg config.Config) PluginDTO {
-			return PluginDTO{
-				Position: cfg.Plugins.Layout.Position,
-				Items:    layoutItemsPointer(cfg.Plugins.Layout.Items),
-				Styles:   layoutStylesPointer(cfg.Plugins.Layout.Styles),
+type cachedQuote struct {
+	key       quoteCacheKey
+	text      string
+	expiresAt time.Time
+}
+
+type quoteCall struct {
+	key  quoteCacheKey
+	done chan struct{}
+	text string
+	err  error
+}
+
+type quoteCache struct {
+	mu       sync.Mutex
+	entry    *cachedQuote
+	inFlight *quoteCall
+}
+
+func (c *quoteCache) get(ctx context.Context, key quoteCacheKey, fetch func(context.Context) (string, error)) (string, error) {
+	for {
+		c.mu.Lock()
+		if c.entry != nil && c.entry.key == key && time.Now().Before(c.entry.expiresAt) {
+			text := c.entry.text
+			c.mu.Unlock()
+			return text, nil
+		}
+		if c.inFlight != nil {
+			call := c.inFlight
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-call.done:
+				if call.key == key {
+					return call.text, call.err
+				}
 			}
-		},
-		update: updateLayoutSettings,
-	},
-	plugins.IDQuote: {
-		settings: func(cfg config.Config) PluginDTO {
-			return PluginDTO{
-				URL:           cfg.Plugins.Quote.URL,
-				JSONPath:      cfg.Plugins.Quote.JSONPath,
-				Refresh:       durString(cfg.Plugins.Quote.Refresh.Duration),
-				FontFamily:    cfg.Plugins.Quote.FontFamily,
-				Color:         cfg.Plugins.Quote.Color,
-				FontSize:      cfg.Plugins.Quote.FontSize,
-				QuotePosition: positionPointer(cfg.Plugins.Quote.Position),
-				Tone:          cfg.Plugins.Quote.Tone,
-				Shadow:        cfg.Plugins.Quote.Shadow,
+			continue
+		}
+		call := &quoteCall{key: key, done: make(chan struct{})}
+		c.inFlight = call
+		c.mu.Unlock()
+
+		call.text, call.err = fetch(ctx)
+
+		c.mu.Lock()
+		if call.err == nil {
+			c.entry = &cachedQuote{
+				key:       key,
+				text:      call.text,
+				expiresAt: time.Now().Add(key.refresh),
 			}
-		},
-		update: updateQuoteSettings,
-	},
-	plugins.IDHistory: {
-		settings: func(cfg config.Config) PluginDTO {
-			return PluginDTO{
-				RetentionDays: cfg.Plugins.History.RetentionDays,
-				ShowOnFrame:   boolPointer(cfg.Plugins.History.ShowOnFrame),
-			}
-		},
-		update: updateHistorySettings,
-	},
+		}
+		c.inFlight = nil
+		close(call.done)
+		c.mu.Unlock()
+		return call.text, call.err
+	}
 }
 
 func (s *server) registerPluginRoutes(api huma.API) {
@@ -153,7 +146,7 @@ func (s *server) registerPluginRoutes(api huma.API) {
 		if s.store == nil {
 			return nil, huma.Error503ServiceUnavailable("plugin management is not configured")
 		}
-		return &getPluginsOutput{Body: pluginDTOs(s.store.Snapshot())}, nil
+		return &getPluginsOutput{Body: pluginDTOs(s.store.Snapshot(), s.pluginRegistry)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -198,8 +191,8 @@ func (s *server) registerPluginRoutes(api huma.API) {
 		if s.store == nil {
 			return nil, huma.Error503ServiceUnavailable("plugin management is not configured")
 		}
-		cfg := s.store.Snapshot().Plugins.History
-		if !cfg.Installed || !cfg.Enabled {
+		cfg := s.store.Snapshot()
+		if module := cfg.Plugins.Module(plugins.IDHistory); !module.Installed || !module.Enabled {
 			return nil, huma.Error409Conflict("temperature history plugin is not enabled")
 		}
 		if input.Hours < 1 || input.Hours > 720 {
@@ -225,16 +218,23 @@ func (s *server) registerPluginRoutes(api huma.API) {
 	})
 	s.kioskExempt("/api/plugins/daily-quote/quote")
 	s.kioskExempt("/api/plugins/temperature-history/history")
+
+	for _, definition := range s.pluginRegistry.Definitions() {
+		if definition.RegisterRoutes != nil {
+			definition.RegisterRoutes(api)
+		}
+	}
 }
 
-func pluginDTOs(cfg config.Config) []PluginDTO {
-	descriptors := plugins.Catalog(cfg.Plugins)
+func pluginDTOs(cfg config.Config, registry *plugins.Registry) []PluginDTO {
+	descriptors := registry.Catalog(cfg.Plugins)
 	out := make([]PluginDTO, 0, len(descriptors))
 	for _, descriptor := range descriptors {
 		dto := PluginDTO{Descriptor: descriptor}
-		if api, ok := pluginAPIs[descriptor.ID]; ok && api.settings != nil {
-			dto = api.settings(cfg)
-			dto.Descriptor = descriptor
+		if definition, ok := registry.Find(descriptor.ID); ok && definition.Settings != nil {
+			settings := definition.Settings(cfg)
+			settings.Descriptor = descriptor
+			dto = settings
 		}
 		out = append(out, dto)
 	}
@@ -247,7 +247,7 @@ func (s *server) handlePluginAction(input *pluginActionInput) (*pluginMutationOu
 	}
 	var invalid error
 	if err := s.store.Update(func(c *config.Config) error {
-		if err := updatePluginLifecycle(&c.Plugins, input.PluginID, input.Action); err != nil {
+		if err := updatePluginLifecycle(&c.Plugins, input.PluginID, input.Action, s.pluginRegistry); err != nil {
 			invalid = err
 			return err
 		}
@@ -268,7 +268,7 @@ func (s *server) handlePluginAction(input *pluginActionInput) (*pluginMutationOu
 	if runtimeErr != nil {
 		return nil, huma.Error500InternalServerError("plugin state saved but history storage could not be updated: " + runtimeErr.Error())
 	}
-	return &pluginMutationOutput{Body: pluginDTOs(s.store.Snapshot())}, nil
+	return &pluginMutationOutput{Body: pluginDTOs(s.store.Snapshot(), s.pluginRegistry)}, nil
 }
 
 func (s *server) handlePluginSettings(input *pluginSettingsInput) (*pluginMutationOutput, error) {
@@ -277,12 +277,12 @@ func (s *server) handlePluginSettings(input *pluginSettingsInput) (*pluginMutati
 	}
 	var invalid error
 	if err := s.store.Update(func(c *config.Config) error {
-		api, ok := pluginAPIs[input.PluginID]
-		if !ok || api.update == nil {
+		definition, ok := s.pluginRegistry.Find(input.PluginID)
+		if !ok || definition.Update == nil {
 			invalid = fmt.Errorf("unknown plugin %q", input.PluginID)
 			return invalid
 		}
-		if err := api.update(c, input.Body); err != nil {
+		if err := definition.Update(c, input.Body); err != nil {
 			invalid = err
 			return err
 		}
@@ -303,7 +303,7 @@ func (s *server) handlePluginSettings(input *pluginSettingsInput) (*pluginMutati
 	if runtimeErr != nil {
 		return nil, huma.Error500InternalServerError("plugin settings saved but history storage could not be updated: " + runtimeErr.Error())
 	}
-	return &pluginMutationOutput{Body: pluginDTOs(s.store.Snapshot())}, nil
+	return &pluginMutationOutput{Body: pluginDTOs(s.store.Snapshot(), s.pluginRegistry)}, nil
 }
 
 func (s *server) handlePluginDesign(input *pluginDesignInput) (*pluginMutationOutput, error) {
@@ -335,95 +335,34 @@ func (s *server) handlePluginDesign(input *pluginDesignInput) (*pluginMutationOu
 		return nil, huma.Error500InternalServerError("design saved but history storage could not be updated: " + err.Error())
 	}
 	s.publishKioskConfig()
-	return &pluginMutationOutput{Body: pluginDTOs(s.store.Snapshot())}, nil
+	return &pluginMutationOutput{Body: pluginDTOs(s.store.Snapshot(), s.pluginRegistry)}, nil
 }
 
-func updatePluginLifecycle(cfg *config.PluginsConfig, id, action string) error {
-	definition, ok := plugins.Find(id)
-	if !ok || definition.Lifecycle == nil {
+func updatePluginLifecycle(cfg *config.PluginsConfig, id, action string, registry *plugins.Registry) error {
+	if _, ok := registry.Find(id); !ok {
 		return fmt.Errorf("unknown plugin %q", id)
 	}
-	installed, enabled := definition.Lifecycle(cfg)
-	if installed == nil || enabled == nil {
-		return fmt.Errorf("plugin %q has an incomplete lifecycle definition", id)
-	}
+	module := cfg.Module(id)
 	switch action {
 	case "activate":
-		*installed, *enabled = true, true
+		module.Installed, module.Enabled = true, true
 	case "deactivate":
-		*enabled = false
+		module.Enabled = false
 	case "install":
-		*installed, *enabled = true, false
+		module.Installed, module.Enabled = true, false
 	case "uninstall":
-		*installed, *enabled = false, false
+		module.Installed, module.Enabled = false, false
 	case "enable":
-		if !*installed {
+		if !module.Installed {
 			return fmt.Errorf("plugin must be installed before it can be enabled")
 		}
-		*enabled = true
+		module.Enabled = true
 	case "disable":
-		*enabled = false
+		module.Enabled = false
 	default:
 		return fmt.Errorf("unknown plugin action %q", action)
 	}
-	return nil
-}
-
-func updateLayoutSettings(c *config.Config, input PluginSettingsDTO) error {
-	if input.Position != "" {
-		c.Plugins.Layout.Position = input.Position
-	}
-	if input.Items != nil {
-		c.Plugins.Layout.Items = *input.Items
-	}
-	if input.Styles != nil {
-		c.Plugins.Layout.Styles = *input.Styles
-	}
-	return nil
-}
-
-func updateQuoteSettings(c *config.Config, input PluginSettingsDTO) error {
-	if input.URL != "" {
-		c.Plugins.Quote.URL = input.URL
-	}
-	if input.JSONPath != "" || input.URL != "" {
-		c.Plugins.Quote.JSONPath = input.JSONPath
-	}
-	if input.Refresh != "" {
-		refresh, err := parseDuration(input.Refresh, "plugins.daily_quote.refresh")
-		if err != nil {
-			return err
-		}
-		c.Plugins.Quote.Refresh = refresh
-	}
-	if input.FontFamily != "" {
-		c.Plugins.Quote.FontFamily = input.FontFamily
-	}
-	if input.Color != "" {
-		c.Plugins.Quote.Color = input.Color
-	}
-	if input.FontSize != nil {
-		c.Plugins.Quote.FontSize = *input.FontSize
-	}
-	if input.QuotePosition != nil {
-		c.Plugins.Quote.Position = *input.QuotePosition
-	}
-	if input.Tone != "" {
-		c.Plugins.Quote.Tone = input.Tone
-	}
-	if input.Shadow != "" {
-		c.Plugins.Quote.Shadow = input.Shadow
-	}
-	return nil
-}
-
-func updateHistorySettings(c *config.Config, input PluginSettingsDTO) error {
-	if input.RetentionDays != 0 {
-		c.Plugins.History.RetentionDays = input.RetentionDays
-	}
-	if input.ShowOnFrame != nil {
-		c.Plugins.History.ShowOnFrame = *input.ShowOnFrame
-	}
+	cfg.SetModule(id, module)
 	return nil
 }
 
@@ -431,9 +370,13 @@ func (s *server) applyPluginRuntimeState() error {
 	if s.history == nil || s.store == nil {
 		return nil
 	}
-	cfg := s.store.Snapshot().Plugins.History
-	s.history.SetEnabled(cfg.Installed && cfg.Enabled)
-	if err := s.history.SetRetention(cfg.RetentionDays); err != nil {
+	cfg := s.store.Snapshot()
+	module := cfg.Plugins.Module(plugins.IDHistory)
+	if err := s.history.SetEnabled(module.Installed && module.Enabled); err != nil {
+		s.log.Error("temperature history: failed to flush on deactivation", "err", err)
+		return err
+	}
+	if err := s.history.SetRetention(cfg.Plugins.History.RetentionDays); err != nil {
 		s.log.Error("temperature history: failed to apply retention", "err", err)
 		return err
 	}
@@ -455,37 +398,61 @@ func (s *server) handleDailyQuote(ctx context.Context) (*quoteOutput, error) {
 	if s.store == nil {
 		return nil, huma.Error503ServiceUnavailable("plugin management is not configured")
 	}
-	cfg := s.store.Snapshot().Plugins.Quote
-	if !cfg.Installed || !cfg.Enabled {
+	config := s.store.Snapshot()
+	cfg := config.Plugins.Quote
+	module := config.Plugins.Module(plugins.IDQuote)
+	if !module.Installed || !module.Enabled {
 		return nil, huma.Error409Conflict("daily quote plugin is not enabled")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.URL, nil)
-	if err != nil {
-		return nil, huma.Error422UnprocessableEntity("invalid quote URL")
-	}
-	client := &http.Client{Timeout: 8 * time.Second}
-	response, err := client.Do(req)
-	if err != nil {
-		return nil, huma.Error502BadGateway("quote server request failed: " + err.Error())
-	}
-	defer response.Body.Close()
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return nil, huma.Error502BadGateway(fmt.Sprintf("quote server returned HTTP %d", response.StatusCode))
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, 32*1024+1))
-	if err != nil {
-		return nil, huma.Error502BadGateway("failed to read quote response: " + err.Error())
-	}
-	if len(body) > 32*1024 {
-		return nil, huma.Error502BadGateway("quote response exceeds 32 KiB")
-	}
-	text, err := extractQuote(body, cfg.JSONPath)
+	text, err := s.quoteCache.get(ctx, quoteCacheKey{
+		url:      cfg.URL,
+		jsonPath: cfg.JSONPath,
+		refresh:  cfg.Refresh.Duration,
+	}, s.fetchDailyQuote(cfg.URL, cfg.JSONPath))
 	if err != nil {
 		return nil, huma.Error502BadGateway(err.Error())
 	}
 	output := &quoteOutput{}
 	output.Body.Text = text
 	return output, nil
+}
+
+func (s *server) fetchDailyQuote(url, jsonPath string) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		text, err := s.fetchQuote(ctx, url, jsonPath)
+		if err != nil {
+			s.log.Warn("daily quote refresh failed", "err", err)
+		}
+		return text, err
+	}
+}
+
+func (s *server) fetchQuote(ctx context.Context, url, jsonPath string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", fmt.Errorf("invalid quote URL")
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	response, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("quote server request failed: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return "", fmt.Errorf("quote server returned HTTP %d", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 32*1024+1))
+	if err != nil {
+		return "", fmt.Errorf("failed to read quote response: %w", err)
+	}
+	if len(body) > 32*1024 {
+		return "", fmt.Errorf("quote response exceeds 32 KiB")
+	}
+	text, err := extractQuote(body, jsonPath)
+	if err != nil {
+		return "", err
+	}
+	return text, nil
 }
 
 func extractQuote(body []byte, path string) (string, error) {

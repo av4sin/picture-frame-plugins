@@ -37,6 +37,7 @@ func TestKioskEventPayload(t *testing.T) {
 		Tone:       "warm",
 		Shadow:     "soft",
 	}
+	cfg.Normalize()
 	got := KioskEventPayload(cfg, true)
 
 	if got.Locale != "en-US" {
@@ -418,6 +419,7 @@ func TestApplyDTORoundTrip(t *testing.T) {
 		Tone:       "dark",
 		Shadow:     "soft",
 	}
+	current.Normalize()
 	dto := toDTO(current)
 	// Provide secrets explicitly so they survive the round-trip.
 	dto.Weather.APIKey = current.Weather.APIKey

@@ -62,6 +62,13 @@ func (s *Store) Update(fn func(*Config) error) error {
 
 func cloneConfig(c Config) Config {
 	out := c
+	if c.Plugins.Modules != nil {
+		out.Plugins.Modules = make(map[string]PluginModuleConfig, len(c.Plugins.Modules))
+		for id, module := range c.Plugins.Modules {
+			module.Settings = cloneSettings(module.Settings)
+			out.Plugins.Modules[id] = module
+		}
+	}
 	if c.Sensors != nil {
 		out.Sensors = make([]SensorConfig, len(c.Sensors))
 		for i, s := range c.Sensors {
@@ -71,6 +78,32 @@ func cloneConfig(c Config) Config {
 		}
 	}
 	return out
+}
+
+func cloneSettings(values map[string]any) map[string]any {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]any, len(values))
+	for key, value := range values {
+		out[key] = cloneSettingValue(value)
+	}
+	return out
+}
+
+func cloneSettingValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		return cloneSettings(typed)
+	case []any:
+		out := make([]any, len(typed))
+		for index, item := range typed {
+			out[index] = cloneSettingValue(item)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 func writeAtomic(path string, data []byte) error {

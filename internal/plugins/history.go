@@ -2,10 +2,12 @@ package plugins
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -19,6 +21,8 @@ import (
 const (
 	maxHistorySamples      = 100000
 	historyCompactInterval = 100
+	historyBatchSize       = 32
+	historyFlushInterval   = 5 * time.Minute
 )
 
 type Sample struct {
@@ -37,6 +41,7 @@ type History struct {
 	retention          time.Duration
 	now                func() time.Time
 	samples            []Sample
+	pending            []Sample
 	pendingCompactions int
 }
 
@@ -57,14 +62,21 @@ func NewHistory(path string, log *slog.Logger, retentionDays int, enabled bool) 
 			return nil, err
 		}
 		h.pendingCompactions = 0
+		h.pending = nil
 	}
 	return h, nil
 }
 
-func (h *History) SetEnabled(enabled bool) {
+func (h *History) SetEnabled(enabled bool) error {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.enabled && !enabled {
+		if err := h.flushLocked(); err != nil {
+			return err
+		}
+	}
 	h.enabled = enabled
-	h.mu.Unlock()
+	return nil
 }
 
 func (h *History) SetRetention(days int) error {
@@ -81,6 +93,7 @@ func (h *History) SetRetention(days int) error {
 		return err
 	}
 	h.pendingCompactions = 0
+	h.pending = nil
 	return nil
 }
 
@@ -88,6 +101,8 @@ func (h *History) Clear() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.samples = h.samples[:0]
+	h.pending = nil
+	h.pendingCompactions = 0
 	if err := os.Remove(h.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -112,13 +127,9 @@ func (h *History) Record(sample Sample) error {
 		h.pendingCompactions++
 	}
 	h.samples = append(h.samples, sample)
-	rewrite := h.pendingCompactions >= historyCompactInterval
-	if err := h.appendLocked(sample, rewrite); err != nil {
-		h.pendingCompactions = historyCompactInterval
-		return err
-	}
-	if rewrite {
-		h.pendingCompactions = 0
+	h.pending = append(h.pending, sample)
+	if len(h.pending) >= historyBatchSize || h.pendingCompactions >= historyCompactInterval {
+		return h.flushLocked()
 	}
 	return nil
 }
@@ -221,7 +232,15 @@ func (h *History) PruneExpired() error {
 		return err
 	}
 	h.pendingCompactions = 0
+	h.pending = nil
 	return nil
+}
+
+// Flush writes buffered samples to disk in one batch.
+func (h *History) Flush() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.flushLocked()
 }
 
 func (h *History) Run(ctx context.Context, bus *state.Bus) {
@@ -229,13 +248,22 @@ func (h *History) Run(ctx context.Context, bus *state.Bus) {
 	defer unsubscribe()
 	prune := time.NewTicker(time.Hour)
 	defer prune.Stop()
+	flush := time.NewTicker(historyFlushInterval)
+	defer flush.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			if err := h.Flush(); err != nil {
+				h.log.Error("temperature history: failed to flush pending samples on shutdown", "err", err)
+			}
 			return
 		case <-prune.C:
 			if err := h.PruneExpired(); err != nil {
 				h.log.Error("temperature history: failed to prune expired samples", "err", err)
+			}
+		case <-flush.C:
+			if err := h.Flush(); err != nil {
+				h.log.Error("temperature history: failed to flush pending samples", "err", err)
 			}
 		case event, ok := <-ch:
 			if !ok {
@@ -339,25 +367,65 @@ func (h *History) load() error {
 	return nil
 }
 
-func (h *History) appendLocked(sample Sample, rewrite bool) error {
-	if rewrite {
-		return h.persistLocked()
+func (h *History) flushLocked() error {
+	if len(h.pending) == 0 && h.pendingCompactions < historyCompactInterval {
+		return nil
+	}
+	if h.pendingCompactions >= historyCompactInterval {
+		if err := h.persistLocked(); err != nil {
+			return err
+		}
+		h.pendingCompactions = 0
+		h.pending = nil
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(h.path), 0o700); err != nil {
 		return fmt.Errorf("create temperature history directory: %w", err)
+	}
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	for _, sample := range h.pending {
+		if err := encoder.Encode(sample); err != nil {
+			return fmt.Errorf("encode temperature history batch: %w", err)
+		}
 	}
 	f, err := os.OpenFile(h.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("open temperature history: %w", err)
 	}
-	if err := json.NewEncoder(f).Encode(sample); err != nil {
+	offset, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
 		f.Close()
-		return fmt.Errorf("write temperature history: %w", err)
+		return fmt.Errorf("seek temperature history: %w", err)
+	}
+	n, err := f.Write(buffer.Bytes())
+	if err != nil {
+		return h.rollbackAppend(f, offset, fmt.Errorf("write temperature history batch: %w", err))
+	}
+	if n != buffer.Len() {
+		return h.rollbackAppend(f, offset, io.ErrShortWrite)
+	}
+	if err := f.Sync(); err != nil {
+		return h.rollbackAppend(f, offset, fmt.Errorf("sync temperature history batch: %w", err))
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close temperature history: %w", err)
 	}
+	h.pending = nil
 	return nil
+}
+
+func (h *History) rollbackAppend(f *os.File, offset int64, cause error) error {
+	if err := f.Truncate(offset); err != nil {
+		cause = errors.Join(cause, fmt.Errorf("rollback partial temperature history batch: %w", err))
+	}
+	if err := f.Sync(); err != nil {
+		cause = errors.Join(cause, fmt.Errorf("sync rolled back temperature history: %w", err))
+	}
+	if err := f.Close(); err != nil {
+		cause = errors.Join(cause, fmt.Errorf("close temperature history after rollback: %w", err))
+	}
+	return cause
 }
 
 func (h *History) pruneLocked() bool {

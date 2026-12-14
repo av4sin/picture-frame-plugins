@@ -116,13 +116,14 @@ type Config struct {
 	ActiveOutput string
 
 	// Config editing
-	Store         *config.Store     // persisted config state; nil in tests that don't exercise config
-	RunningConfig config.Config     // initial snapshot of what live subsystems reflect (== saved at startup)
-	LiveConfig    LiveConfig        // nil in dev/tests; applies Tier-1 changes in-process
-	Restart       func() error      // nil in dev/tests; triggers an in-place re-exec.
-	HostMetrics   HostMetricsReader // nil in tests; supplies Pi telemetry for the system card
-	Power         PowerController   // nil in tests; reboots or powers off the host
-	History       *plugins.History  // nil when temperature history is not wired
+	Store          *config.Store     // persisted config state; nil in tests that don't exercise config
+	RunningConfig  config.Config     // initial snapshot of what live subsystems reflect (== saved at startup)
+	LiveConfig     LiveConfig        // nil in dev/tests; applies Tier-1 changes in-process
+	Restart        func() error      // nil in dev/tests; triggers an in-place re-exec.
+	HostMetrics    HostMetricsReader // nil in tests; supplies Pi telemetry for the system card
+	Power          PowerController   // nil in tests; reboots or powers off the host
+	History        *plugins.History  // nil when temperature history is not wired
+	PluginRegistry *plugins.Registry
 }
 
 // HostMetricsReader supplies Pi telemetry for the dashboard system card.
@@ -139,30 +140,32 @@ type PowerController interface {
 }
 
 type server struct {
-	log           *slog.Logger
-	screen        ScreenController
-	schedule      ScreenSchedule
-	rotator       RotationController
-	bus           *state.Bus
-	lib           *library.Library
-	slideshow     SlideshowController
-	imagesRoot    *os.Root
-	kioskBeater   KioskBeater
-	aspect        *library.AspectStore
-	order         *library.OrderStore
-	planner       SlidePlanner
-	backend       string
-	syncer        SyncerStatus
-	updater       UpdaterStatus
-	wifiMgr       WiFiManager
-	sysfsBase     string
-	activeOutput  string
-	weatherActive bool
-	hostMetrics   HostMetricsReader
-	power         PowerController
-	history       *plugins.History
-	auth          *auth.Authenticator
-	authMu        sync.Mutex // serializes bcrypt work; see checkPasswordGated
+	log            *slog.Logger
+	screen         ScreenController
+	schedule       ScreenSchedule
+	rotator        RotationController
+	bus            *state.Bus
+	lib            *library.Library
+	slideshow      SlideshowController
+	imagesRoot     *os.Root
+	kioskBeater    KioskBeater
+	aspect         *library.AspectStore
+	order          *library.OrderStore
+	planner        SlidePlanner
+	backend        string
+	syncer         SyncerStatus
+	updater        UpdaterStatus
+	wifiMgr        WiFiManager
+	sysfsBase      string
+	activeOutput   string
+	weatherActive  bool
+	hostMetrics    HostMetricsReader
+	power          PowerController
+	history        *plugins.History
+	pluginRegistry *plugins.Registry
+	quoteCache     quoteCache
+	auth           *auth.Authenticator
+	authMu         sync.Mutex // serializes bcrypt work; see checkPasswordGated
 
 	// cookie-less kiosk routes; see kioskExempt
 	kioskPaths    map[string]bool
@@ -186,34 +189,39 @@ func NewServer(cfg Config) http.Handler {
 	if sysfsBase == "" {
 		sysfsBase = "/sys/class"
 	}
+	pluginRegistry := cfg.PluginRegistry
+	if pluginRegistry == nil {
+		pluginRegistry = plugins.DefaultRegistry()
+	}
 	s := &server{
-		log:           cfg.Log,
-		screen:        cfg.Screen,
-		schedule:      cfg.Schedule,
-		rotator:       cfg.Rotator,
-		bus:           cfg.Bus,
-		lib:           cfg.Library,
-		slideshow:     cfg.Slideshow,
-		imagesRoot:    cfg.ImagesRoot,
-		kioskBeater:   cfg.KioskBeater,
-		aspect:        cfg.Aspect,
-		order:         cfg.Order,
-		planner:       cfg.Planner,
-		backend:       backend,
-		syncer:        cfg.Syncer,
-		updater:       cfg.Updater,
-		wifiMgr:       cfg.WiFi,
-		sysfsBase:     sysfsBase,
-		activeOutput:  cfg.ActiveOutput,
-		weatherActive: cfg.WeatherActive,
-		hostMetrics:   cfg.HostMetrics,
-		power:         cfg.Power,
-		history:       cfg.History,
-		auth:          auth.New(),
-		store:         cfg.Store,
-		running:       cfg.RunningConfig,
-		liveConfig:    cfg.LiveConfig,
-		restart:       cfg.Restart,
+		log:            cfg.Log,
+		screen:         cfg.Screen,
+		schedule:       cfg.Schedule,
+		rotator:        cfg.Rotator,
+		bus:            cfg.Bus,
+		lib:            cfg.Library,
+		slideshow:      cfg.Slideshow,
+		imagesRoot:     cfg.ImagesRoot,
+		kioskBeater:    cfg.KioskBeater,
+		aspect:         cfg.Aspect,
+		order:          cfg.Order,
+		planner:        cfg.Planner,
+		backend:        backend,
+		syncer:         cfg.Syncer,
+		updater:        cfg.Updater,
+		wifiMgr:        cfg.WiFi,
+		sysfsBase:      sysfsBase,
+		activeOutput:   cfg.ActiveOutput,
+		weatherActive:  cfg.WeatherActive,
+		hostMetrics:    cfg.HostMetrics,
+		power:          cfg.Power,
+		history:        cfg.History,
+		pluginRegistry: pluginRegistry,
+		auth:           auth.New(),
+		store:          cfg.Store,
+		running:        cfg.RunningConfig,
+		liveConfig:     cfg.LiveConfig,
+		restart:        cfg.Restart,
 	}
 
 	r := chi.NewRouter()

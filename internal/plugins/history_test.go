@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,12 +27,14 @@ func TestHistoryPersistsAndPrunesSamples(t *testing.T) {
 	if err := history.Record(Sample{Timestamp: now.Add(-time.Hour), Source: "internet", Label: "Internet", Value: 8.2}); err != nil {
 		t.Fatal(err)
 	}
+	if err := history.Flush(); err != nil {
+		t.Fatal(err)
+	}
 
 	got := history.Query(now.Add(-48 * time.Hour))
 	if len(got) != 1 || got[0].Source != "internet" || got[0].Value != 8.2 {
 		t.Fatalf("Query() = %+v, want only the recent internet sample", got)
 	}
-
 	reloaded, err := NewHistory(path, testutil.NopLogger(), 2, true)
 	if err != nil {
 		t.Fatal(err)
@@ -39,6 +42,46 @@ func TestHistoryPersistsAndPrunesSamples(t *testing.T) {
 	got = reloaded.Query(now.Add(-48 * time.Hour))
 	if len(got) != 1 || got[0].Label != "Internet" {
 		t.Fatalf("reloaded Query() = %+v, want persisted recent sample", got)
+	}
+}
+
+func TestHistoryBuffersSamplesUntilFlush(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	history, err := NewHistory(path, testutil.NopLogger(), 7, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range historyBatchSize - 1 {
+		if err := history.Record(Sample{
+			Timestamp: time.Now().Add(time.Duration(i) * time.Second),
+			Source:    "ble",
+			Label:     "Bedroom",
+			Value:     float64(20 + i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("history file exists before batch threshold, stat err = %v", err)
+	}
+	if err := history.Record(Sample{Timestamp: time.Now(), Source: "ble", Label: "Bedroom", Value: 99}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("batch threshold did not flush history file: %v", err)
+	}
+	if err := history.Record(Sample{Timestamp: time.Now(), Source: "ble", Label: "Bedroom", Value: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := history.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := NewHistory(path, testutil.NopLogger(), 7, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Query(time.Time{}); len(got) != historyBatchSize+1 {
+		t.Fatalf("reloaded history has %d samples, want %d", len(got), historyBatchSize+1)
 	}
 }
 

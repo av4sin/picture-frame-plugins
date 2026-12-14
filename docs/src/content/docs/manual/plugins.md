@@ -78,10 +78,26 @@ again, new readings continue to be recorded.
 
 ## Adding a bundled plugin
 
-Plugin metadata and lifecycle accessors are registered in `internal/plugins/catalog.go`. Add the
-plugin's configuration and defaults in `internal/config`, then add its settings serializer and
-updater to the `pluginAPIs` registry in `internal/httpapi/plugins.go`. Registry tests ensure every
-catalog entry has both handlers. Add plugin-specific UI in the Plugins page and only add dedicated
-API routes or kiosk payload fields when the feature needs them. Keep plugin-specific validation and
-runtime behavior with that plugin rather than adding new cases to shared lifecycle and settings
-dispatch.
+Plugins are bundled extensions: they are compiled with the application, not downloaded as
+third-party code. To add one without changing the shared plugin catalog, API dispatcher, or kiosk
+payload:
+
+1. Add a file to `internal/plugins` and register a `Definition` with `MustRegister`. Give it a
+   unique descriptor ID. The optional `Settings` and `Update` callbacks serialize and validate its
+   settings; persist plugin-owned values in `cfg.Plugins.Module(id).Settings` rather than adding
+   fields to the shared config structure.
+2. If the plugin needs API endpoints, define them in its `RegisterRoutes` callback. The host mounts
+   these routes alongside the generic list, lifecycle, and settings endpoints.
+3. Add an admin settings component at
+   `web/src/lib/plugin-extensions/settings/<plugin-id>.svelte` and/or a kiosk component at
+   `web/src/lib/plugin-extensions/kiosk/<plugin-id>.svelte`. The host discovers components by their
+   filename, shows settings for the matching plugin, and renders kiosk components only while their
+   plugin is active. Kiosk components receive the plugin's generic settings as a `settings` prop.
+4. Add focused tests for the plugin callbacks and any API or kiosk behavior it owns.
+
+Plugins without custom settings, routes, or UI can use the generic lifecycle API without adding
+those optional pieces. Keep behavior and validation with the plugin that owns them; shared
+dispatchers should not grow plugin-ID-specific cases.
+
+Temperature-history samples are buffered in memory and written in batches of 32 samples or every
+five minutes. Disabling collection flushes pending samples before it stops.

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/MateEke/picture-frame/internal/config"
+	"github.com/MateEke/picture-frame/internal/plugins"
 	"github.com/MateEke/picture-frame/internal/state"
 	"github.com/MateEke/picture-frame/internal/version"
 )
@@ -231,6 +232,9 @@ func toDTO(cfg config.Config) ConfigDTO {
 	for i, s := range cfg.Sensors {
 		sensors[i] = sensorToDTO(s)
 	}
+	layoutModule := cfg.Plugins.Module(plugins.IDLayout)
+	quoteModule := cfg.Plugins.Module(plugins.IDQuote)
+	historyModule := cfg.Plugins.Module(plugins.IDHistory)
 	return ConfigDTO{
 		LogLevel:         logLevelOrDefault(cfg.LogLevel),
 		BluetoothAdapter: cfg.BluetoothAdapter,
@@ -270,13 +274,13 @@ func toDTO(cfg config.Config) ConfigDTO {
 		},
 		Plugins: &PluginsDTO{
 			Layout: LayoutPluginDTO{
-				PluginLifecycleDTO: PluginLifecycleDTO{Installed: cfg.Plugins.Layout.Installed, Enabled: cfg.Plugins.Layout.Enabled},
+				PluginLifecycleDTO: PluginLifecycleDTO{Installed: layoutModule.Installed, Enabled: layoutModule.Enabled},
 				Position:           cfg.Plugins.Layout.Position,
 				Items:              layoutItemsPointer(cfg.Plugins.Layout.Items),
 				Styles:             layoutStylesPointer(cfg.Plugins.Layout.Styles),
 			},
 			Quote: QuotePluginDTO{
-				PluginLifecycleDTO: PluginLifecycleDTO{Installed: cfg.Plugins.Quote.Installed, Enabled: cfg.Plugins.Quote.Enabled},
+				PluginLifecycleDTO: PluginLifecycleDTO{Installed: quoteModule.Installed, Enabled: quoteModule.Enabled},
 				URL:                cfg.Plugins.Quote.URL,
 				JSONPath:           cfg.Plugins.Quote.JSONPath,
 				Refresh:            durString(cfg.Plugins.Quote.Refresh.Duration),
@@ -288,7 +292,7 @@ func toDTO(cfg config.Config) ConfigDTO {
 				Shadow:             stringPointer(cfg.Plugins.Quote.Shadow),
 			},
 			History: HistoryPluginDTO{
-				PluginLifecycleDTO: PluginLifecycleDTO{Installed: cfg.Plugins.History.Installed, Enabled: cfg.Plugins.History.Enabled},
+				PluginLifecycleDTO: PluginLifecycleDTO{Installed: historyModule.Installed, Enabled: historyModule.Enabled},
 				RetentionDays:      cfg.Plugins.History.RetentionDays,
 				ShowOnFrame:        boolPointer(cfg.Plugins.History.ShowOnFrame),
 			},
@@ -387,8 +391,9 @@ func applyPluginsDTO(dst *config.PluginsConfig, dto PluginsDTO) error {
 	if err != nil {
 		return err
 	}
-	dst.Layout.Installed = dto.Layout.Installed
-	dst.Layout.Enabled = dto.Layout.Enabled
+	layoutModule := dst.Module(plugins.IDLayout)
+	layoutModule.Installed, layoutModule.Enabled = dto.Layout.Installed, dto.Layout.Enabled
+	dst.SetModule(plugins.IDLayout, layoutModule)
 	dst.Layout.Position = dto.Layout.Position
 	if dto.Layout.Items != nil {
 		dst.Layout.Items = *dto.Layout.Items
@@ -396,8 +401,9 @@ func applyPluginsDTO(dst *config.PluginsConfig, dto PluginsDTO) error {
 	if dto.Layout.Styles != nil {
 		dst.Layout.Styles = *dto.Layout.Styles
 	}
-	dst.Quote.Installed = dto.Quote.Installed
-	dst.Quote.Enabled = dto.Quote.Enabled
+	quoteModule := dst.Module(plugins.IDQuote)
+	quoteModule.Installed, quoteModule.Enabled = dto.Quote.Installed, dto.Quote.Enabled
+	dst.SetModule(plugins.IDQuote, quoteModule)
 	dst.Quote.URL = dto.Quote.URL
 	dst.Quote.JSONPath = dto.Quote.JSONPath
 	dst.Quote.Refresh = refresh
@@ -419,8 +425,9 @@ func applyPluginsDTO(dst *config.PluginsConfig, dto PluginsDTO) error {
 	if dto.Quote.Shadow != nil {
 		dst.Quote.Shadow = *dto.Quote.Shadow
 	}
-	dst.History.Installed = dto.History.Installed
-	dst.History.Enabled = dto.History.Enabled
+	historyModule := dst.Module(plugins.IDHistory)
+	historyModule.Installed, historyModule.Enabled = dto.History.Installed, dto.History.Enabled
+	dst.SetModule(plugins.IDHistory, historyModule)
 	dst.History.RetentionDays = dto.History.RetentionDays
 	if dto.History.ShowOnFrame != nil {
 		dst.History.ShowOnFrame = *dto.History.ShowOnFrame
@@ -636,7 +643,16 @@ func parseDurationOr(s, field string, fallback config.Duration) (config.Duration
 // (see startup.WeatherEnabled) gates the weather UI.
 func KioskEventPayload(cfg config.Config, weatherActive bool) state.KioskPayload {
 	layout := "bottom"
-	if cfg.Plugins.Layout.Installed && cfg.Plugins.Layout.Enabled {
+	layoutModule := cfg.Plugins.Module(plugins.IDLayout)
+	quoteModule := cfg.Plugins.Module(plugins.IDQuote)
+	historyModule := cfg.Plugins.Module(plugins.IDHistory)
+	modules := make(map[string]state.KioskModulePayload)
+	for id, module := range cfg.Plugins.Modules {
+		if module.Installed && module.Enabled {
+			modules[id] = state.KioskModulePayload{Enabled: true, Settings: module.Settings}
+		}
+	}
+	if layoutModule.Installed && layoutModule.Enabled {
 		layout = cfg.Plugins.Layout.Position
 	}
 	return state.KioskPayload{
@@ -658,7 +674,7 @@ func KioskEventPayload(cfg config.Config, weatherActive bool) state.KioskPayload
 			Readings: kioskVisualStyle(cfg.Plugins.Layout.Styles.Readings),
 			Chart:    kioskVisualStyle(cfg.Plugins.Layout.Styles.Chart),
 		},
-		DailyQuote:   cfg.Plugins.Quote.Installed && cfg.Plugins.Quote.Enabled,
+		DailyQuote:   quoteModule.Installed && quoteModule.Enabled,
 		QuoteRefresh: int(cfg.Plugins.Quote.Refresh.Seconds()),
 		QuoteStyle: state.KioskQuoteStyle{
 			FontFamily: cfg.Plugins.Quote.FontFamily,
@@ -668,7 +684,8 @@ func KioskEventPayload(cfg config.Config, weatherActive bool) state.KioskPayload
 			Tone:       cfg.Plugins.Quote.Tone,
 			Shadow:     cfg.Plugins.Quote.Shadow,
 		},
-		TemperatureChart: cfg.Plugins.History.Installed && cfg.Plugins.History.Enabled && cfg.Plugins.History.ShowOnFrame,
+		TemperatureChart: historyModule.Installed && historyModule.Enabled && cfg.Plugins.History.ShowOnFrame,
+		Modules:          modules,
 	}
 }
 

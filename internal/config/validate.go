@@ -238,13 +238,27 @@ func (w WeatherConfig) validate() error {
 }
 
 func (p PluginsConfig) validate() error {
-	if err := p.Layout.validate(); err != nil {
+	for id, module := range p.Modules {
+		if module.Enabled && !module.Installed {
+			return fmt.Errorf("plugin %q cannot be enabled before installation", id)
+		}
+	}
+	layout := p.Layout
+	layoutModule := p.Module(PluginLayoutID)
+	layout.Installed, layout.Enabled = layoutModule.Installed, layoutModule.Enabled
+	if err := layout.validate(); err != nil {
 		return err
 	}
-	if err := p.Quote.validate(); err != nil {
+	quote := p.Quote
+	quoteModule := p.Module(PluginQuoteID)
+	quote.Installed, quote.Enabled = quoteModule.Installed, quoteModule.Enabled
+	if err := quote.validate(); err != nil {
 		return err
 	}
-	return p.History.validate()
+	history := p.History
+	historyModule := p.Module(PluginHistoryID)
+	history.Installed, history.Enabled = historyModule.Installed, historyModule.Enabled
+	return history.validate()
 }
 
 func (p LayoutPluginConfig) validate() error {

@@ -200,7 +200,7 @@ func run() error {
 		*historyPath,
 		log,
 		cfg.Plugins.History.RetentionDays,
-		cfg.Plugins.History.Installed && cfg.Plugins.History.Enabled,
+		cfg.Plugins.Module(plugins.IDHistory).Enabled,
 	)
 	if err != nil {
 		return fmt.Errorf("init temperature history: %w", err)

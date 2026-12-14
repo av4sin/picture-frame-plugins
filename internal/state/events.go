@@ -63,20 +63,26 @@ func (TouchPayload) busPayload() {}
 
 // KioskPayload carries the kiosk overlay's render inputs.
 type KioskPayload struct {
-	Version          string            `json:"version"` // running build; the kiosk reloads when it changes (post-update)
-	Locale           string            `json:"locale"`
-	HideClockDate    bool              `json:"hide_clock_date"`
-	Timezone         string            `json:"timezone"`
-	Sensors          []string          `json:"sensors"`
-	Weather          bool              `json:"weather"`
-	Labels           KioskLabels       `json:"labels"`
-	Layout           string            `json:"layout"`
-	LayoutItems      KioskLayoutItems  `json:"layout_items"`
-	LayoutStyles     KioskLayoutStyles `json:"layout_styles"`
-	DailyQuote       bool              `json:"daily_quote"`
-	QuoteRefresh     int               `json:"quote_refresh_seconds"`
-	QuoteStyle       KioskQuoteStyle   `json:"quote_style"`
-	TemperatureChart bool              `json:"temperature_chart"`
+	Version          string                        `json:"version"` // running build; the kiosk reloads when it changes (post-update)
+	Locale           string                        `json:"locale"`
+	HideClockDate    bool                          `json:"hide_clock_date"`
+	Timezone         string                        `json:"timezone"`
+	Sensors          []string                      `json:"sensors"`
+	Weather          bool                          `json:"weather"`
+	Labels           KioskLabels                   `json:"labels"`
+	Layout           string                        `json:"layout"`
+	LayoutItems      KioskLayoutItems              `json:"layout_items"`
+	LayoutStyles     KioskLayoutStyles             `json:"layout_styles"`
+	DailyQuote       bool                          `json:"daily_quote"`
+	QuoteRefresh     int                           `json:"quote_refresh_seconds"`
+	QuoteStyle       KioskQuoteStyle               `json:"quote_style"`
+	TemperatureChart bool                          `json:"temperature_chart"`
+	Modules          map[string]KioskModulePayload `json:"modules,omitempty"`
+}
+
+type KioskModulePayload struct {
+	Enabled  bool           `json:"enabled"`
+	Settings map[string]any `json:"settings,omitempty"`
 }
 
 type KioskPosition struct {

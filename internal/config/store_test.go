@@ -120,10 +120,26 @@ func TestStoreConcurrentUpdates(t *testing.T) {
 	wg.Wait()
 }
 
+func TestStoreSnapshotsDeepCopyExtensionSettings(t *testing.T) {
+	initial := config.Config{Plugins: config.PluginsConfig{Modules: map[string]config.PluginModuleConfig{
+		"example": {Settings: map[string]any{"nested": map[string]any{"value": "original"}}},
+	}}}
+	store := config.NewStore(initial, filepath.Join(t.TempDir(), "o.toml"))
+	snapshot := store.Snapshot()
+	nested := snapshot.Plugins.Modules["example"].Settings["nested"].(map[string]any)
+	nested["value"] = "changed"
+
+	got := store.Snapshot().Plugins.Modules["example"].Settings["nested"].(map[string]any)["value"]
+	if got != "original" {
+		t.Fatalf("snapshot mutation changed stored extension settings: %v", got)
+	}
+}
+
 // Fails if a new reference-typed Config field isn't deep-copied by cloneConfig.
 func TestCloneConfigCoversEveryReferenceField(t *testing.T) {
 	deepCopied := map[string]bool{
 		"Config.Sensors":               true,
+		"PluginsConfig.Modules":        true,
 		"SensorConfig.Characteristics": true,
 		"SensorConfig.MockReadings":    true,
 	}

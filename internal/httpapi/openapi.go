@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/MateEke/picture-frame/internal/config"
+	"github.com/MateEke/picture-frame/internal/plugins"
 )
 
 func OpenAPISpec() ([]byte, error) {
@@ -18,7 +19,10 @@ func OpenAPISpec() ([]byte, error) {
 	humaConfig.Info.Description = "Picture frame kiosk API"
 	api := humachi.New(r, humaConfig)
 
-	s := &server{backend: config.BackendFS}
+	s := &server{
+		backend:        config.BackendFS,
+		pluginRegistry: plugins.DefaultRegistry(),
+	}
 	s.registerRoutes(api)
 
 	return json.MarshalIndent(api.OpenAPI(), "", "  ")

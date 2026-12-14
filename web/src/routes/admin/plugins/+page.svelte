@@ -16,6 +16,7 @@
 	} from '#lib/historyChart.js';
 	import { magneticSnap, visualStyleCss } from '#lib/layoutDesigner.js';
 	import { filterPlugins } from '#lib/pluginFilters.js';
+	import { pluginSettingsExtensions } from '#lib/pluginExtensions.js';
 
 	const sse = getSSEContext();
 	type Plugin = PluginDto;
@@ -600,6 +601,7 @@
 		</div>
 		<div class="grid gap-5">
 			{#each filteredPlugins as plugin (plugin.id)}
+				{@const ExtensionSettings = pluginSettingsExtensions.get(plugin.id)}
 				<section class="card bg-surface-100-900 overflow-hidden rounded-2xl border">
 					<div class="flex items-center justify-between gap-4 p-4 sm:p-5">
 						<h2 class="h4 min-w-0 flex-1">
@@ -656,6 +658,14 @@
 								{plugin.description}
 							</p>
 						</div>
+
+						{#if ExtensionSettings}
+							<ExtensionSettings
+								{plugin}
+								{saving}
+								onSave={(settings) => saveSettings(plugin.id, settings)}
+							/>
+						{/if}
 
 						{#if plugin.id === 'daily-quote' && !quoteURL.trim()}
 							<p

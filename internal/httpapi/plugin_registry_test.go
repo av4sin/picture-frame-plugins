@@ -8,12 +8,11 @@ import (
 
 func TestEveryPluginDefinitionHasAPIHandlers(t *testing.T) {
 	definitions := plugins.Definitions()
-	if len(pluginAPIs) != len(definitions) {
-		t.Fatalf("API registry has %d entries for %d plugin definitions", len(pluginAPIs), len(definitions))
+	if len(definitions) == 0 {
+		t.Fatal("plugin registry must not be empty")
 	}
 	for _, definition := range definitions {
-		api, ok := pluginAPIs[definition.Descriptor.ID]
-		if !ok || api.settings == nil || api.update == nil {
+		if definition.Settings == nil || definition.Update == nil {
 			t.Errorf("plugin %q must register settings and update handlers", definition.Descriptor.ID)
 		}
 	}

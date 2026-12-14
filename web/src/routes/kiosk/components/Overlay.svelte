@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { Component } from 'svelte';
 	import { getSSEContext } from '#lib/sse.svelte.js';
 	import {
 		formatClockParts,
@@ -11,6 +12,7 @@
 	import { weatherIconFor } from './weather-icons';
 	import { overlayShiftPair } from './overlayShift';
 	import { visualStyleCss } from '#lib/layoutDesigner.js';
+	import { kioskPluginExtensions, type KioskPluginProps } from '#lib/pluginExtensions.js';
 
 	const sse = getSSEContext();
 
@@ -52,12 +54,30 @@
 	let configuredSensors = $derived(new Set(sse.kiosk?.sensors ?? []));
 	let weatherEnabled = $derived(sse.kiosk?.weather ?? false);
 	let labels = $derived(sse.kiosk?.labels ?? { outside: '', inside: '', humidity: '' });
+	let kioskExtensions = $derived.by(() => {
+		const active: {
+			id: string;
+			component: Component<KioskPluginProps>;
+			settings: Record<string, unknown>;
+		}[] = [];
+		for (const [id, module] of Object.entries(sse.kiosk?.modules ?? {})) {
+			const component = kioskPluginExtensions.get(id);
+			if (module.enabled && component) {
+				active.push({ id, component, settings: module.settings ?? {} });
+			}
+		}
+		return active;
+	});
 	let showInsideTemp = $derived(configuredSensors.has('inside:temperature'));
 	let showHumidity = $derived(configuredSensors.has('inside:humidity'));
 	let showOutside = $derived(configuredSensors.has('outside:temperature') || weatherEnabled);
 	let showReadings = $derived(showOutside || showInsideTemp || showHumidity);
 	let showOverlay = $derived(
-		!hideClockDate || showReadings || quoteEnabled || temperatureChartEnabled
+		!hideClockDate ||
+			showReadings ||
+			quoteEnabled ||
+			temperatureChartEnabled ||
+			kioskExtensions.length > 0
 	);
 
 	let now = $state(new Date());
@@ -398,6 +418,10 @@
 				</div>
 			</div>
 		{/if}
+		{#each kioskExtensions as extension (extension.id)}
+			{@const KioskExtension = extension.component}
+			<KioskExtension settings={extension.settings} />
+		{/each}
 	</div>
 {/if}
 

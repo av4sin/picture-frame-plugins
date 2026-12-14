@@ -1,11 +1,13 @@
 package httpapi_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/MateEke/picture-frame/internal/plugins"
 	"github.com/MateEke/picture-frame/internal/state"
 	"github.com/MateEke/picture-frame/internal/testutil"
+	"github.com/danielgtaylor/huma/v2"
 )
 
 func TestPluginLifecycleRequiresInstallAndPersists(t *testing.T) {
@@ -79,12 +82,96 @@ func TestPluginActivationSwitchPersistsState(t *testing.T) {
 	}
 }
 
+func TestRegisteredPluginUsesGenericHTTPAndConfigExtensionPoints(t *testing.T) {
+	const pluginID = "community-example"
+	type extensionOutput struct {
+		Body map[string]string
+	}
+	registry := plugins.NewRegistry()
+	definition := plugins.Definition{
+		Descriptor: plugins.Descriptor{
+			ID:          pluginID,
+			Name:        "Community example",
+			Category:    "content",
+			Description: "A plugin registered outside the core catalog.",
+		},
+		Settings: func(saved config.Config) plugins.PluginDTO {
+			return plugins.PluginDTO{
+				Descriptor: plugins.Descriptor{ID: pluginID},
+				Values:     saved.Plugins.Module(pluginID).Settings,
+			}
+		},
+		Update: func(saved *config.Config, input plugins.PluginSettingsDTO) error {
+			module := saved.Plugins.Module(pluginID)
+			module.Settings = input.Values
+			saved.Plugins.SetModule(pluginID, module)
+			return nil
+		},
+		RegisterRoutes: func(api huma.API) {
+			huma.Register(api, huma.Operation{
+				OperationID: "get-community-example-message",
+				Method:      http.MethodGet,
+				Path:        "/api/plugins/community-example/message",
+			}, func(_ context.Context, _ *struct{}) (*extensionOutput, error) {
+				return &extensionOutput{Body: map[string]string{"message": "Hello from an extension"}}, nil
+			})
+		},
+	}
+	if err := registry.Register(definition); err != nil {
+		t.Fatal(err)
+	}
+
+	saved := defaultSaved()
+	store := config.NewStore(saved, filepath.Join(t.TempDir(), "overrides.toml"))
+	srv := httpapi.NewServer(httpapi.Config{
+		Log:            testutil.NopLogger(),
+		Screen:         &mockScreen{},
+		Bus:            state.NewBus(),
+		Store:          store,
+		RunningConfig:  saved,
+		PluginRegistry: registry,
+	})
+
+	catalog := httptest.NewRecorder()
+	srv.ServeHTTP(catalog, httptest.NewRequest(http.MethodGet, "/api/plugins", nil))
+	if catalog.Code != http.StatusOK ||
+		!strings.Contains(catalog.Body.String(), `"id":"community-example"`) {
+		t.Fatalf("registered plugin missing from catalog: got %d (%s)", catalog.Code, catalog.Body.String())
+	}
+
+	message := httptest.NewRecorder()
+	srv.ServeHTTP(message, httptest.NewRequest(http.MethodGet, "/api/plugins/community-example/message", nil))
+	if message.Code != http.StatusOK || !strings.Contains(message.Body.String(), "Hello from an extension") {
+		t.Fatalf("registered plugin route was not mounted: got %d (%s)", message.Code, message.Body.String())
+	}
+
+	settings := httptest.NewRecorder()
+	settingsRequest := httptest.NewRequest(
+		http.MethodPut,
+		"/api/plugins/community-example",
+		strings.NewReader(`{"values":{"message":"Hello from an extension"}}`),
+	)
+	settingsRequest.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(settings, settingsRequest)
+	if settings.Code != http.StatusOK ||
+		!strings.Contains(settings.Body.String(), `"message":"Hello from an extension"`) {
+		t.Fatalf("registered plugin settings were not updated: got %d (%s)", settings.Code, settings.Body.String())
+	}
+
+	activate := httptest.NewRecorder()
+	srv.ServeHTTP(activate, httptest.NewRequest(http.MethodPost, "/api/plugins/community-example/activate", nil))
+	if activate.Code != http.StatusOK || !store.Snapshot().Plugins.Module(pluginID).Enabled {
+		t.Fatalf("registered plugin lifecycle was not updated: got %d (%s)", activate.Code, activate.Body.String())
+	}
+}
+
 func TestPluginSettingsAndHistoryEndpoint(t *testing.T) {
 	saved := defaultSaved()
 	saved.Plugins.Layout.Installed = true
 	saved.Plugins.Layout.Enabled = true
 	saved.Plugins.History.Installed = true
 	saved.Plugins.History.Enabled = true
+	saved.Normalize()
 	history, err := plugins.NewHistory(
 		filepath.Join(t.TempDir(), "history.jsonl"),
 		testutil.NopLogger(),
@@ -176,6 +263,7 @@ func TestPluginDesignEndpointUpdatesPositionsAndStylesTogether(t *testing.T) {
 	saved := defaultSaved()
 	saved.Plugins.Layout.Installed = true
 	saved.Plugins.Quote.Installed = true
+	saved.Normalize()
 	store := config.NewStore(saved, filepath.Join(t.TempDir(), "overrides.toml"))
 	srv := httpapi.NewServer(httpapi.Config{
 		Log:           testutil.NopLogger(),
@@ -206,7 +294,9 @@ func TestPluginDesignEndpointUpdatesPositionsAndStylesTogether(t *testing.T) {
 }
 
 func TestDailyQuoteFetchesConfiguredJSONField(t *testing.T) {
+	var requests atomic.Int32
 	quoteServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":{"quote":"A little progress each day."}}`))
 	}))
@@ -220,6 +310,7 @@ func TestDailyQuoteFetchesConfiguredJSONField(t *testing.T) {
 		JSONPath:  "data.quote",
 		Refresh:   config.Duration{Duration: time.Hour},
 	}
+	saved.Normalize()
 	srv := httpapi.NewServer(httpapi.Config{
 		Log:           testutil.NopLogger(),
 		Screen:        &mockScreen{},
@@ -227,19 +318,24 @@ func TestDailyQuoteFetchesConfiguredJSONField(t *testing.T) {
 		Store:         config.NewStore(saved, filepath.Join(t.TempDir(), "overrides.toml")),
 		RunningConfig: saved,
 	})
-	response := httptest.NewRecorder()
-	srv.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/plugins/daily-quote/quote", nil))
-	if response.Code != http.StatusOK {
-		t.Fatalf("quote request: got %d, want 200 (%s)", response.Code, response.Body.String())
+	for range 2 {
+		response := httptest.NewRecorder()
+		srv.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/plugins/daily-quote/quote", nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("quote request: got %d, want 200 (%s)", response.Code, response.Body.String())
+		}
+		var result struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Text != "A little progress each day." {
+			t.Fatalf("quote text = %q", result.Text)
+		}
 	}
-	var result struct {
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
-	if result.Text != "A little progress each day." {
-		t.Fatalf("quote text = %q", result.Text)
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("upstream quote requests = %d, want 1 during cache interval", got)
 	}
 }
 
@@ -262,6 +358,7 @@ func TestDailyQuoteExtractsRSS2JSONArrayDescription(t *testing.T) {
 		FontSize:   1.25,
 		Position:   config.ElementPosition{X: 50, Y: 86},
 	}
+	saved.Normalize()
 	srv := httpapi.NewServer(httpapi.Config{
 		Log:           testutil.NopLogger(),
 		Screen:        &mockScreen{},
@@ -297,6 +394,7 @@ func TestQuoteSettingsUpdateStyleAndPosition(t *testing.T) {
 		FontSize:   1.25,
 		Position:   config.ElementPosition{X: 50, Y: 86},
 	}
+	saved.Normalize()
 	srv := httpapi.NewServer(httpapi.Config{
 		Log:           testutil.NopLogger(),
 		Screen:        &mockScreen{},

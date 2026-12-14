@@ -997,7 +997,7 @@ retention_days = 14
 		t.Fatalf("validate plugin config: %v", err)
 	}
 	if cfg.Plugins.Layout.Position != "left" || cfg.Plugins.Quote.Refresh.Duration != 2*time.Hour ||
-		cfg.Plugins.History.RetentionDays != 14 || !cfg.Plugins.History.Enabled || !cfg.Plugins.History.ShowOnFrame ||
+		cfg.Plugins.History.RetentionDays != 14 || !cfg.Plugins.Module(config.PluginHistoryID).Enabled || !cfg.Plugins.History.ShowOnFrame ||
 		cfg.Plugins.Layout.Items.Clock.X != 12 || cfg.Plugins.Layout.Items.Chart.Y != 15 ||
 		cfg.Plugins.Quote.FontFamily != "serif" || cfg.Plugins.Quote.Color != "#224466" ||
 		cfg.Plugins.Quote.FontSize != 2.5 || cfg.Plugins.Quote.Position.Y != 90 {
@@ -1037,6 +1037,7 @@ func TestPluginConfigSupportsExtendedFontsAndVisualStyles(t *testing.T) {
 	cfg.Plugins.Quote.FontFamily = "schibsted"
 	cfg.Plugins.Quote.Tone = "warm"
 	cfg.Plugins.Quote.Shadow = "soft"
+	cfg.Normalize()
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("validate extended plugin styles: %v", err)
 	}
@@ -1058,6 +1059,7 @@ func TestPluginConfigRejectsUnsafeOrInvalidSettings(t *testing.T) {
 		URL:       "file:///etc/passwd",
 		Refresh:   config.Duration{Duration: time.Hour},
 	}
+	cfg.Normalize()
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected non-HTTP quote URL to be rejected")
 	}

@@ -210,11 +210,36 @@ type WeatherConfig struct {
 	Units         string   `toml:"units"` // "standard" | "metric" | "imperial"; default "metric"
 }
 
-// PluginsConfig stores lifecycle and settings for the bundled extensions.
+const (
+	PluginLayoutID  = "layout"
+	PluginQuoteID   = "daily-quote"
+	PluginHistoryID = "temperature-history"
+)
+
+// PluginsConfig stores module state plus settings for built-in modules.
 type PluginsConfig struct {
-	Layout  LayoutPluginConfig  `toml:"layout"`
-	Quote   QuotePluginConfig   `toml:"daily_quote"`
-	History HistoryPluginConfig `toml:"temperature_history"`
+	Modules map[string]PluginModuleConfig `toml:"modules"`
+	Layout  LayoutPluginConfig            `toml:"layout"`
+	Quote   QuotePluginConfig             `toml:"daily_quote"`
+	History HistoryPluginConfig           `toml:"temperature_history"`
+}
+
+// PluginModuleConfig is the generic persisted state for a registered extension.
+type PluginModuleConfig struct {
+	Installed bool           `toml:"installed" json:"installed"`
+	Enabled   bool           `toml:"enabled" json:"enabled"`
+	Settings  map[string]any `toml:"settings" json:"settings,omitempty"`
+}
+
+func (p PluginsConfig) Module(id string) PluginModuleConfig {
+	return p.Modules[id]
+}
+
+func (p *PluginsConfig) SetModule(id string, module PluginModuleConfig) {
+	if p.Modules == nil {
+		p.Modules = make(map[string]PluginModuleConfig)
+	}
+	p.Modules[id] = module
 }
 
 type LayoutPluginConfig struct {
@@ -429,6 +454,23 @@ func (c *Config) Normalize() {
 	if c.Plugins.History.RetentionDays <= 0 {
 		c.Plugins.History.RetentionDays = def.Plugins.History.RetentionDays
 	}
+	for _, plugin := range []struct {
+		id        string
+		installed bool
+		enabled   bool
+	}{
+		{PluginLayoutID, c.Plugins.Layout.Installed, c.Plugins.Layout.Enabled},
+		{PluginQuoteID, c.Plugins.Quote.Installed, c.Plugins.Quote.Enabled},
+		{PluginHistoryID, c.Plugins.History.Installed, c.Plugins.History.Enabled},
+	} {
+		module := c.Plugins.Module(plugin.id)
+		module.Installed = module.Installed || plugin.installed
+		module.Enabled = module.Enabled || plugin.enabled
+		c.Plugins.SetModule(plugin.id, module)
+	}
+	c.Plugins.Layout.Installed, c.Plugins.Layout.Enabled = false, false
+	c.Plugins.Quote.Installed, c.Plugins.Quote.Enabled = false, false
+	c.Plugins.History.Installed, c.Plugins.History.Enabled = false, false
 }
 
 func normalizeElementVisualStyle(style, fallback ElementVisualStyle) ElementVisualStyle {

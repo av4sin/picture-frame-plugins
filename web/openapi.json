@@ -738,6 +738,22 @@
         ],
         "type": "object"
       },
+      "KioskModulePayload": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "settings": {
+            "additionalProperties": {},
+            "type": "object"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
       "KioskPayload": {
         "additionalProperties": false,
         "properties": {
@@ -761,6 +777,12 @@
           },
           "locale": {
             "type": "string"
+          },
+          "modules": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/KioskModulePayload"
+            },
+            "type": "object"
           },
           "quote_refresh_seconds": {
             "format": "int64",
@@ -1219,6 +1241,10 @@
           },
           "url": {
             "type": "string"
+          },
+          "values": {
+            "additionalProperties": {},
+            "type": "object"
           }
         },
         "required": [
@@ -1368,6 +1394,10 @@
           },
           "url": {
             "type": "string"
+          },
+          "values": {
+            "additionalProperties": {},
+            "type": "object"
           }
         },
         "type": "object"

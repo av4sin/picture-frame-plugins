@@ -1,11 +1,18 @@
 package plugins
 
-import "github.com/MateEke/picture-frame/internal/config"
+import (
+	"fmt"
+	"sort"
+	"sync"
+
+	"github.com/MateEke/picture-frame/internal/config"
+	"github.com/danielgtaylor/huma/v2"
+)
 
 const (
-	IDLayout  = "layout"
-	IDQuote   = "daily-quote"
-	IDHistory = "temperature-history"
+	IDLayout  = config.PluginLayoutID
+	IDQuote   = config.PluginQuoteID
+	IDHistory = config.PluginHistoryID
 )
 
 type Descriptor struct {
@@ -18,54 +25,95 @@ type Descriptor struct {
 }
 
 type Definition struct {
-	Descriptor Descriptor
-	Lifecycle  func(*config.PluginsConfig) (installed, enabled *bool)
+	Descriptor     Descriptor
+	Settings       func(config.Config) PluginDTO
+	Update         func(*config.Config, PluginSettingsDTO) error
+	RegisterRoutes func(huma.API)
 }
 
-var definitions = []Definition{
-	{
-		Descriptor: Descriptor{ID: IDLayout, Name: "Display layout", Category: "Design", Description: "Choose where the clock and readings appear on the frame."},
-		Lifecycle: func(cfg *config.PluginsConfig) (*bool, *bool) {
-			return &cfg.Layout.Installed, &cfg.Layout.Enabled
-		},
-	},
-	{
-		Descriptor: Descriptor{ID: IDQuote, Name: "Daily quote", Category: "Content", Description: "Show a quote fetched from a configurable HTTP(S) JSON or text endpoint."},
-		Lifecycle: func(cfg *config.PluginsConfig) (*bool, *bool) {
-			return &cfg.Quote.Installed, &cfg.Quote.Enabled
-		},
-	},
-	{
-		Descriptor: Descriptor{ID: IDHistory, Name: "Temperature history", Category: "Charts", Description: "Compare sensor and internet temperature and humidity in separate or combined admin charts, with an optional temperature chart on the frame."},
-		Lifecycle: func(cfg *config.PluginsConfig) (*bool, *bool) {
-			return &cfg.History.Installed, &cfg.History.Enabled
-		},
-	},
+type Registry struct {
+	mu          sync.RWMutex
+	definitions map[string]Definition
 }
 
-func Definitions() []Definition {
-	return append([]Definition(nil), definitions...)
+func NewRegistry() *Registry {
+	return &Registry{definitions: make(map[string]Definition)}
 }
 
-func Find(id string) (Definition, bool) {
-	for _, definition := range definitions {
-		if definition.Descriptor.ID == id {
-			return definition, true
-		}
+func (r *Registry) Register(definition Definition) error {
+	if definition.Descriptor.ID == "" {
+		return fmt.Errorf("plugin definition must have an ID")
 	}
-	return Definition{}, false
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.definitions[definition.Descriptor.ID]; exists {
+		return fmt.Errorf("plugin %q is already registered", definition.Descriptor.ID)
+	}
+	r.definitions[definition.Descriptor.ID] = definition
+	return nil
 }
 
-func Catalog(cfg config.PluginsConfig) []Descriptor {
+func (r *Registry) MustRegister(definition Definition) {
+	if err := r.Register(definition); err != nil {
+		panic(err)
+	}
+}
+
+func (r *Registry) Definitions() []Definition {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Definition, 0, len(r.definitions))
+	for _, definition := range r.definitions {
+		out = append(out, definition)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Descriptor.ID < out[j].Descriptor.ID
+	})
+	return out
+}
+
+func (r *Registry) Find(id string) (Definition, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	definition, ok := r.definitions[id]
+	return definition, ok
+}
+
+func (r *Registry) Catalog(cfg config.PluginsConfig) []Descriptor {
+	definitions := r.Definitions()
 	out := make([]Descriptor, 0, len(definitions))
 	for _, definition := range definitions {
 		descriptor := definition.Descriptor
-		if definition.Lifecycle != nil {
-			installed, enabled := definition.Lifecycle(&cfg)
-			descriptor.Installed = installed != nil && *installed
-			descriptor.Enabled = enabled != nil && *enabled
-		}
+		module := cfg.Module(descriptor.ID)
+		descriptor.Installed = module.Installed
+		descriptor.Enabled = module.Enabled
 		out = append(out, descriptor)
 	}
 	return out
+}
+
+var defaultRegistry = NewRegistry()
+
+func Register(definition Definition) error {
+	return defaultRegistry.Register(definition)
+}
+
+func DefaultRegistry() *Registry {
+	return defaultRegistry
+}
+
+func MustRegister(definition Definition) {
+	defaultRegistry.MustRegister(definition)
+}
+
+func Definitions() []Definition {
+	return defaultRegistry.Definitions()
+}
+
+func Find(id string) (Definition, bool) {
+	return defaultRegistry.Find(id)
+}
+
+func Catalog(cfg config.PluginsConfig) []Descriptor {
+	return defaultRegistry.Catalog(cfg)
 }
